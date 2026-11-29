@@ -2916,6 +2916,126 @@ defmodule ExICE.Priv.ICEAgentTest do
     end
   end
 
+  @turn_port_2 3478
+
+  describe "two UDP TURN servers on one socket" do
+    setup do
+      ice_agent =
+        ICEAgent.new(
+          controlling_process: self(),
+          role: :controlling,
+          transport_module: Transport.Mock,
+          if_discovery_module: IfDiscovery.MockSingle,
+          ice_transport_policy: :relay,
+          ice_servers: [
+            %{
+              urls: [
+                "turn:#{@turn_ip_str}:#{@turn_port}?transport=udp",
+                "turn:#{@turn_ip_str}:#{@turn_port_2}?transport=udp"
+              ],
+              username: @turn_username,
+              credential: @turn_password
+            }
+          ]
+        )
+        |> ICEAgent.set_remote_credentials("someufrag", "somepwd")
+        |> ICEAgent.gather_candidates()
+
+      %{ice_agent: ICEAgent.add_remote_candidate(ice_agent, @remote_cand)}
+    end
+
+    test "a packet from the second server goes to that server's relay candidate",
+         %{ice_agent: ice_agent} do
+      [socket] = ice_agent.sockets
+      ice_agent = allocate_on_every_turn_server(ice_agent, socket)
+
+      relay_cands =
+        ice_agent.local_cands |> Map.values() |> Enum.filter(&(&1.base.type == :relay))
+
+      assert relay_cands |> Enum.map(& &1.client.turn_port) |> Enum.sort() ==
+               Enum.sort([@turn_port, @turn_port_2])
+
+      assert Enum.all?(relay_cands, &(&1.base.socket == socket))
+
+      # A Data indication from a peer without a permission: the right client
+      # ignores it. Before routing by TURN address, whichever relay candidate
+      # came first on the socket got it, and a client for the other server
+      # raised FunctionClauseError.
+      indication =
+        Message.new(%Type{class: :indication, method: :data}, [
+          %XORPeerAddress{address: {192, 0, 2, 77}, port: 9999},
+          %Data{value: "hello"}
+        ])
+        |> Message.encode()
+
+      for port <- [@turn_port, @turn_port_2] do
+        ice_agent = ICEAgent.handle_udp(ice_agent, socket, @turn_ip, port, indication)
+        assert ice_agent.local_cands |> Map.values() |> Enum.count(&(&1.base.type == :relay)) == 2
+      end
+    end
+  end
+
+  # Each Ta tick starts one gathering transaction; answer it from the server it
+  # went to (a 401 first, then success) until every server has an allocation.
+  defp allocate_on_every_turn_server(ice_agent, socket, rounds \\ 10)
+
+  defp allocate_on_every_turn_server(ice_agent, _socket, 0), do: ice_agent
+
+  defp allocate_on_every_turn_server(ice_agent, socket, rounds) do
+    before = in_progress_turn_servers(ice_agent)
+    ice_agent = ICEAgent.handle_ta_timeout(ice_agent)
+
+    ice_agent =
+      case MapSet.to_list(MapSet.difference(in_progress_turn_servers(ice_agent), before)) do
+        [{ip, port}] -> allocate_on(ice_agent, socket, ip, port)
+        [] -> ice_agent
+      end
+
+    if ice_agent.gathering_transactions == %{},
+      do: ice_agent,
+      else: allocate_on_every_turn_server(ice_agent, socket, rounds - 1)
+  end
+
+  defp in_progress_turn_servers(ice_agent) do
+    for {{_socket, addr}, %{state: :in_progress}} <- ice_agent.gathering_transactions,
+        into: MapSet.new(),
+        do: addr
+  end
+
+  defp allocate_on(ice_agent, socket, ip, port) do
+    req = next_allocate_request(socket)
+    resp = allocate_error_response(req.transaction_id)
+    ice_agent = ICEAgent.handle_udp(ice_agent, socket, ip, port, resp)
+
+    req = next_allocate_request(socket)
+    resp = relay_allocate_response(req.transaction_id, socket, port)
+    ICEAgent.handle_udp(ice_agent, socket, ip, port, resp)
+  end
+
+  # An allocated relay candidate already sends CreatePermission on the shared
+  # socket; skip anything that isn't an Allocate.
+  defp next_allocate_request(socket) do
+    assert packet = Transport.Mock.recv(socket)
+    assert {:ok, req} = Message.decode(packet)
+
+    if req.type == %Type{class: :request, method: :allocate},
+      do: req,
+      else: next_allocate_request(socket)
+  end
+
+  # Each server relays on its own port, so the two candidates aren't duplicates.
+  defp relay_allocate_response(t_id, socket, turn_port) do
+    {:ok, {sock_ip, sock_port}} = Transport.Mock.sockname(socket)
+
+    Message.new(t_id, %Type{class: :success_response, method: :allocate}, [
+      %XORRelayedAddress{address: @turn_relay_ip, port: @turn_relay_port + turn_port},
+      %Lifetime{value: 600},
+      %XORMappedAddress{address: sock_ip, port: sock_port}
+    ])
+    |> Message.with_integrity(Message.lt_key(@turn_username, @turn_password, @turn_realm))
+    |> Message.encode()
+  end
+
   describe "host to prefabricated srflx mapper" do
     alias ExICE.Priv.Candidate
 
