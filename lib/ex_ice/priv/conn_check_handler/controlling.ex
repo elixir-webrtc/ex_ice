@@ -27,12 +27,29 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlling do
   def handle_conn_check_request(ice_agent, pair, msg, nil) do
     # TODO use triggered check queue
     case Checklist.find_pair(ice_agent.checklist, pair) do
-      nil when ice_agent.state in [:completed, :failed] ->
+      nil when ice_agent.state == :failed ->
         Logger.warning("""
         Received conn check request for non-existing pair in unexpected state: #{ice_agent.state}. Ignoring\
         """)
 
         ice_agent
+
+      nil when ice_agent.state == :completed ->
+        # See RFC 8445, sec. 7.3.1.4 and ConnCheckHandler.Controlled.
+        # As the controlling side, we don't re-nominate after reaching the completed state,
+        # but we still have to respond and verify the pair, so the remote side doesn't
+        # lose consent and we don't keep a remote candidate without a pair.
+        Logger.debug("""
+        Received conn check request for non-existing pair in state completed. \
+        Adding new candidate pair and sending triggered check. Pair: #{inspect(pair.id)}\
+        """)
+
+        pair = %{pair | requests_received: 1}
+        ice_agent = put_in(ice_agent.checklist[pair.id], pair)
+
+        ice_agent
+        |> ICEAgent.send_binding_success_response(pair, msg)
+        |> ICEAgent.send_triggered_check(pair.id)
 
       nil when ice_agent.state in [:new, :checking, :connected] ->
         Logger.debug("Adding new candidate pair: #{inspect(pair)}")
