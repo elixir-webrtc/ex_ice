@@ -2526,6 +2526,119 @@ defmodule ExICE.Priv.ICEAgentTest do
     end
   end
 
+  describe "remote transport address change in completed state as controlling agent" do
+    test "re-sends triggered check on next binding request when previous one was lost" do
+      %{ice_agent: ice_agent, socket: socket, raw_req: raw_req, r_cand: r_cand} =
+        controlling_agent_in_completed(aggressive_nomination: false)
+
+      selected_pair_id = ice_agent.selected_pair_id
+      new_addr = {192, 168, 0, 100}
+      new_port = 9999
+
+      ice_agent = ICEAgent.handle_udp(ice_agent, socket, new_addr, new_port, raw_req)
+      # drop the response and the triggered check
+      drain_packets(socket)
+      assert map_size(ice_agent.conn_checks) == 1
+
+      ice_agent = ICEAgent.handle_udp(ice_agent, socket, new_addr, new_port, raw_req)
+
+      assert {:ok, %Message{type: %Type{class: :success_response}}} =
+               ExSTUN.Message.decode(Transport.Mock.recv(socket))
+
+      # only the newest check is pending
+      assert map_size(ice_agent.conn_checks) == 1
+      req = read_binding_request(socket, "remotepwd")
+      assert nil == ExSTUN.Message.get_attribute(req, UseCandidate)
+      resp = binding_response(req.transaction_id, ice_agent.transport_module, socket, "remotepwd")
+      ice_agent = ICEAgent.handle_udp(ice_agent, socket, new_addr, new_port, resp)
+
+      # the new pair is verified, but we don't re-nominate in the completed state
+      assert [%CandidatePair{state: :succeeded, nominated?: false}] =
+               Enum.filter(Map.values(ice_agent.checklist), fn pair ->
+                 remote_cand = Map.fetch!(ice_agent.remote_cands, pair.remote_cand_id)
+                 {remote_cand.address, remote_cand.port} == {new_addr, new_port}
+               end)
+
+      assert ice_agent.state == :completed
+      assert ice_agent.selected_pair_id == selected_pair_id
+      assert selected_pair(ice_agent).remote_cand_id == r_cand.id
+    end
+
+    test "with aggressive nomination selects verified pair with higher priority" do
+      %{ice_agent: ice_agent, socket: socket, raw_req: raw_req} =
+        controlling_agent_in_completed(aggressive_nomination: true)
+
+      new_addr = {192, 168, 0, 100}
+      new_port = 9999
+
+      ice_agent = ICEAgent.handle_udp(ice_agent, socket, new_addr, new_port, raw_req)
+
+      assert {:ok, %Message{type: %Type{class: :success_response}}} =
+               ExSTUN.Message.decode(Transport.Mock.recv(socket))
+
+      # with aggressive nomination, every check we send nominates
+      req = read_binding_request(socket, "remotepwd")
+      assert {:ok, %UseCandidate{}} = ExSTUN.Message.get_attribute(req, UseCandidate)
+      resp = binding_response(req.transaction_id, ice_agent.transport_module, socket, "remotepwd")
+      ice_agent = ICEAgent.handle_udp(ice_agent, socket, new_addr, new_port, resp)
+
+      # the prflx pair has higher priority than the selected one, so we switch to it
+      assert ice_agent.state == :completed
+      assert %CandidatePair{state: :succeeded, nominated?: true} = pair = selected_pair(ice_agent)
+      remote_cand = Map.fetch!(ice_agent.remote_cands, pair.remote_cand_id)
+      assert {remote_cand.address, remote_cand.port} == {new_addr, new_port}
+    end
+  end
+
+  defp controlling_agent_in_completed(opts) do
+    r_cand = ExICE.Candidate.new(:host, address: {192, 168, 0, 3}, port: 8445, priority: 123)
+
+    ice_agent =
+      ICEAgent.new(
+        controlling_process: self(),
+        role: :controlling,
+        aggressive_nomination: Keyword.fetch!(opts, :aggressive_nomination),
+        transport_module: Transport.Mock,
+        if_discovery_module: IfDiscovery.MockSingle
+      )
+      |> ICEAgent.set_remote_credentials("remoteufrag", "remotepwd")
+      |> ICEAgent.gather_candidates()
+      |> ICEAgent.add_remote_candidate(r_cand)
+      |> ICEAgent.end_of_candidates()
+
+    [socket] = ice_agent.sockets
+
+    # conn check (with nomination when aggressive)
+    ice_agent = ICEAgent.handle_ta_timeout(ice_agent)
+    ice_agent = answer_conn_check(ice_agent, socket, r_cand.address, r_cand.port)
+
+    # with regular nomination, the next Ta tick sends the nominating check
+    ice_agent =
+      if ice_agent.state == :completed do
+        ice_agent
+      else
+        ice_agent = ICEAgent.handle_ta_timeout(ice_agent)
+        answer_conn_check(ice_agent, socket, r_cand.address, r_cand.port)
+      end
+
+    drain_packets(socket)
+
+    assert ice_agent.state == :completed
+    assert selected_pair(ice_agent).remote_cand_id == r_cand.id
+
+    # binding request without use candidate, as sent by the controlled side
+    raw_req =
+      binding_request(
+        ice_agent.role,
+        ice_agent.tiebreaker,
+        "remoteufrag",
+        ice_agent.local_ufrag,
+        ice_agent.local_pwd
+      )
+
+    %{ice_agent: ice_agent, socket: socket, raw_req: raw_req, r_cand: r_cand}
+  end
+
   defp selected_pair(ice_agent), do: Map.fetch!(ice_agent.checklist, ice_agent.selected_pair_id)
 
   defp answer_conn_check(ice_agent, socket, src_ip, src_port) do
