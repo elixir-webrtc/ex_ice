@@ -1423,12 +1423,24 @@ defmodule ExICE.Priv.ICEAgent do
          {:host, %_{base: %{closed?: false}} = local_cand} <-
            {:host, find_host_cand(Map.values(ice_agent.local_cands), socket)},
          {:remote, %_{} = remote_cand} <-
-           {:remote, find_remote_cand(remote_cands, src_ip, src_port)} do
-      %CandidatePair{} =
-        pair = Checklist.find_pair(ice_agent.checklist, local_cand.base.id, remote_cand.id)
-
+           {:remote, find_remote_cand(remote_cands, src_ip, src_port)},
+         {:pair, %CandidatePair{} = pair} <-
+           {:pair, Checklist.find_pair(ice_agent.checklist, local_cand.base.id, remote_cand.id)} do
       handle_data_message(ice_agent, pair, packet)
     else
+      {:pair, nil} ->
+        # We know both candidates but there is no pair between them,
+        # e.g. we refused to create it in the failed state.
+        # Data can only be received on pairs from the checklist.
+        Logger.debug("""
+        Couldn't find candidate pair for:
+        socket: #{inspect(socket)}
+        src address: #{inspect({src_ip, src_port})}.
+        And this is not a STUN message. Ignoring.
+        """)
+
+        ice_agent
+
       {:host, %{base: %{closed?: true}} = host_cand} ->
         log_closed_cand_message(host_cand, src_ip, src_port)
         ice_agent
@@ -2246,6 +2258,30 @@ defmodule ExICE.Priv.ICEAgent do
 
     ice_agent = %{ice_agent | checklist: checklist}
     {valid_pair.id, ice_agent}
+  end
+
+  @doc false
+  # Sends a triggered connectivity check on a pair immediately (RFC 8445, sec. 7.3.1.4).
+  #
+  # Used in the completed state, where the Ta timer doesn't run, so conn checks
+  # are neither paced, retransmitted nor timed out. Instead, every new binding request
+  # from the remote side on a not yet verified pair triggers a new check,
+  # and the previous, still pending check on that pair is dropped.
+  @spec send_triggered_check(t(), integer()) :: t()
+  def send_triggered_check(ice_agent, pair_id) do
+    {stale_conn_checks, conn_checks} =
+      Enum.split_with(ice_agent.conn_checks, fn {_t_id, cc} -> cc.pair_id == pair_id end)
+
+    stale_t_ids = Enum.map(stale_conn_checks, fn {t_id, _cc} -> t_id end)
+
+    ice_agent = %{
+      ice_agent
+      | conn_checks: Map.new(conn_checks),
+        tr_rtx: ice_agent.tr_rtx -- stale_t_ids
+    }
+
+    pair = Map.fetch!(ice_agent.checklist, pair_id)
+    send_conn_check(ice_agent, pair)
   end
 
   @doc false

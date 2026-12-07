@@ -27,12 +27,31 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlling do
   def handle_conn_check_request(ice_agent, pair, msg, nil) do
     # TODO use triggered check queue
     case Checklist.find_pair(ice_agent.checklist, pair) do
-      nil when ice_agent.state in [:completed, :failed] ->
+      nil when ice_agent.state == :failed ->
         Logger.warning("""
         Received conn check request for non-existing pair in unexpected state: #{ice_agent.state}. Ignoring\
         """)
 
         ice_agent
+
+      nil when ice_agent.state == :completed ->
+        # See RFC 8445, sec. 7.3.1.4 and ConnCheckHandler.Controlled.
+        # We have to respond and verify the pair, so the remote side doesn't
+        # lose consent and we don't keep a remote candidate without a pair.
+        # With regular nomination, we don't re-nominate after reaching the completed state.
+        # With aggressive nomination, every check we send nominates, so if the new pair
+        # has at least the priority of the selected one, we switch to it once it's verified.
+        Logger.debug("""
+        Received conn check request for non-existing pair in state completed. \
+        Adding new candidate pair and sending triggered check. Pair: #{inspect(pair.id)}\
+        """)
+
+        pair = %{pair | requests_received: 1}
+        ice_agent = put_in(ice_agent.checklist[pair.id], pair)
+
+        ice_agent
+        |> ICEAgent.send_binding_success_response(pair, msg)
+        |> ICEAgent.send_triggered_check(pair.id)
 
       nil when ice_agent.state in [:new, :checking, :connected] ->
         Logger.debug("Adding new candidate pair: #{inspect(pair)}")
@@ -88,7 +107,10 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlling do
             }
 
             ice_agent = put_in(ice_agent.checklist[r_pair.id], r_pair)
-            ICEAgent.send_binding_success_response(ice_agent, r_pair, msg)
+
+            ice_agent
+            |> ICEAgent.send_binding_success_response(r_pair, msg)
+            |> maybe_send_triggered_check(r_pair)
         end
     end
   end
@@ -152,6 +174,15 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlling do
 
     %{ice_agent | nominating?: {false, nil}}
   end
+
+  # In the completed state, the Ta timer doesn't run, so a lost triggered check
+  # is never retransmitted. Re-send it on every request on a not yet verified pair.
+  defp maybe_send_triggered_check(%{state: :completed} = ice_agent, %{state: state} = pair)
+       when state in [:waiting, :in_progress] do
+    ICEAgent.send_triggered_check(ice_agent, pair.id)
+  end
+
+  defp maybe_send_triggered_check(ice_agent, _pair), do: ice_agent
 
   defp resolve_pair(ice_agent, pair) do
     (pair.discovered_pair_id && Map.fetch!(ice_agent.checklist, pair.discovered_pair_id)) || pair

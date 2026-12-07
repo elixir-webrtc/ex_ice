@@ -12,15 +12,15 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlled do
   def handle_conn_check_request(ice_agent, pair, msg, nil) do
     # TODO use triggered check queue
     case Checklist.find_pair(ice_agent.checklist, pair) do
-      nil when ice_agent.state in [:completed, :failed] ->
-        # This is to make sure we won't add a new pair with prflx candidate
-        # after we have moved to the completed or failed state.
-        # Alternatively, we could answer with error message.
+      nil when ice_agent.state == :failed ->
         Logger.warning("""
         Received conn check request for non-existing pair in unexpected state: #{ice_agent.state}. Ignoring\
         """)
 
         ice_agent
+
+      nil when ice_agent.state == :completed ->
+        add_pair_in_completed(ice_agent, %{pair | requests_received: 1}, msg)
 
       nil when ice_agent.state in [:new, :checking, :connected] ->
         Logger.debug("Adding new candidate pair: #{inspect(pair)}")
@@ -76,7 +76,10 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlled do
             }
 
             ice_agent = put_in(ice_agent.checklist[r_pair.id], r_pair)
-            ICEAgent.send_binding_success_response(ice_agent, r_pair, msg)
+
+            ice_agent
+            |> ICEAgent.send_binding_success_response(r_pair, msg)
+            |> maybe_send_triggered_check(r_pair)
         end
     end
   end
@@ -85,12 +88,15 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlled do
   def handle_conn_check_request(ice_agent, pair, msg, %UseCandidate{}) do
     # TODO use triggered check queue
     case Checklist.find_pair(ice_agent.checklist, pair) do
-      nil when ice_agent.state in [:completed, :failed] ->
+      nil when ice_agent.state == :failed ->
         Logger.warning("""
         Received conn check request for non-existing pair in unexpected state: #{ice_agent.state}. Ignoring\
         """)
 
         ice_agent
+
+      nil when ice_agent.state == :completed ->
+        add_pair_in_completed(ice_agent, %{pair | nominate?: true, requests_received: 1}, msg)
 
       nil when ice_agent.state in [:new, :checking, :connected] ->
         Logger.debug("""
@@ -161,6 +167,27 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlled do
         ice_agent = put_in(ice_agent.checklist[checklist_pair.id], checklist_pair)
         ICEAgent.send_binding_success_response(ice_agent, checklist_pair, msg)
 
+      %CandidatePair{state: state} = checklist_pair
+      when ice_agent.state == :completed and state in [:waiting, :in_progress] ->
+        Logger.debug("""
+        Nomination request on pair that hasn't been verified yet in state completed.
+        Sending triggered check. We will nominate pair once conn check passes.
+        Pair: #{inspect(checklist_pair.id)}
+        """)
+
+        checklist_pair = %{
+          checklist_pair
+          | nominate?: true,
+            last_seen: pair.last_seen,
+            requests_received: checklist_pair.requests_received + 1
+        }
+
+        ice_agent = put_in(ice_agent.checklist[checklist_pair.id], checklist_pair)
+
+        ice_agent
+        |> ICEAgent.send_binding_success_response(checklist_pair, msg)
+        |> ICEAgent.send_triggered_check(checklist_pair.id)
+
       %CandidatePair{} = checklist_pair ->
         r_pair = resolve_pair(ice_agent, checklist_pair)
 
@@ -221,6 +248,33 @@ defmodule ExICE.Priv.ConnCheckHandler.Controlled do
         ice_agent
     end
   end
+
+  # RFC 8445, sec. 7.3.1.4: a binding request on a pair that is not in the checklist
+  # creates a new pair and triggers a conn check on it, also in the completed state.
+  # This happens e.g. when the remote side's NAT changes its mapping in the middle of a session:
+  # the remote side keeps sending binding requests (consent freshness, RFC 7675) and data
+  # on what it considers the same pair, but they now arrive from a new transport address.
+  # We have to respond, so the remote side doesn't lose consent, and verify the new pair,
+  # so we can switch to it once it's nominated.
+  defp add_pair_in_completed(ice_agent, pair, msg) do
+    Logger.debug("""
+    Received conn check request for non-existing pair in state completed. \
+    Adding new candidate pair and sending triggered check. Pair: #{inspect(pair.id)}\
+    """)
+
+    ice_agent = put_in(ice_agent.checklist[pair.id], pair)
+
+    ice_agent
+    |> ICEAgent.send_binding_success_response(pair, msg)
+    |> ICEAgent.send_triggered_check(pair.id)
+  end
+
+  defp maybe_send_triggered_check(%{state: :completed} = ice_agent, %{state: state} = pair)
+       when state in [:waiting, :in_progress] do
+    ICEAgent.send_triggered_check(ice_agent, pair.id)
+  end
+
+  defp maybe_send_triggered_check(ice_agent, _pair), do: ice_agent
 
   defp resolve_pair(ice_agent, pair) do
     (pair.discovered_pair_id && Map.fetch!(ice_agent.checklist, pair.discovered_pair_id)) || pair
