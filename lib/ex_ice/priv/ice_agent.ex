@@ -1333,7 +1333,7 @@ defmodule ExICE.Priv.ICEAgent do
   defp handle_turn_message_raw(ice_agent, socket, src_ip, src_port, packet) do
     local_cands = Map.values(ice_agent.local_cands)
 
-    case find_relay_cand_by_socket(local_cands, socket) do
+    case find_relay_cand_by_turn_server(local_cands, socket, src_ip, src_port) do
       nil ->
         Logger.debug("""
         Couldn't find relay candidate for:
@@ -2775,8 +2775,13 @@ defmodule ExICE.Priv.ICEAgent do
     Enum.find(cands, fn cand -> cand.base.socket == socket and cand.base.type == :host end)
   end
 
-  defp find_relay_cand_by_socket(cands, socket) do
-    Enum.find(cands, fn cand -> cand.base.type == :relay and cand.base.socket == socket end)
+  # Every UDP TURN server gets its own allocation from the same socket, so the
+  # socket alone doesn't say which relay candidate a TURN packet is for.
+  defp find_relay_cand_by_turn_server(cands, socket, src_ip, src_port) do
+    Enum.find(cands, fn cand ->
+      cand.base.type == :relay and cand.base.socket == socket and
+        cand.client.turn_ip == src_ip and cand.client.turn_port == src_port
+    end)
   end
 
   defp find_relay_cand_by_client(cands, client_ref) do
