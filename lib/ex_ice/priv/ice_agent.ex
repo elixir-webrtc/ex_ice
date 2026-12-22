@@ -233,6 +233,7 @@ defmodule ExICE.Priv.ICEAgent do
       packets_sent: ice_agent.packets_sent,
       packets_received: ice_agent.packets_received,
       unmatched_requests: ice_agent.unmatched_requests,
+      selected_candidate_pair_id: ice_agent.selected_pair_id,
       selected_candidate_pair_changes: ice_agent.selected_candidate_pair_changes,
       state: ice_agent.state,
       role: ice_agent.role,

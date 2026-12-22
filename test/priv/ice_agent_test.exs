@@ -362,6 +362,23 @@ defmodule ExICE.Priv.ICEAgentTest do
     assert new_ice_agent == ice_agent
   end
 
+  test "get_stats/1 links the selected pair to stable candidate IDs" do
+    %{ice_agent: agent} = controlling_agent_in_completed(aggressive_nomination: false)
+    selected = selected_pair(agent)
+
+    stats = ICEAgent.get_stats(agent)
+    assert [pair] = stats.candidate_pairs
+    assert [local] = stats.local_candidates
+    assert [remote] = stats.remote_candidates
+    assert local.id == pair.local_cand_id
+    assert remote.id == pair.remote_cand_id
+    assert stats.selected_candidate_pair_id == selected.id
+    assert pair.id == stats.selected_candidate_pair_id
+    assert ICEAgent.get_stats(agent).local_candidates == [local]
+
+    assert ICEAgent.get_stats(ICEAgent.restart(agent)).selected_candidate_pair_id == nil
+  end
+
   test "close/1" do
     ice_agent =
       ICEAgent.new(
