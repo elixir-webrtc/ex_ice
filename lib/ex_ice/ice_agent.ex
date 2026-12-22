@@ -275,12 +275,17 @@ defmodule ExICE.ICEAgent do
   * `packets_sent` - data packets sent. This does not include connectivity checks.
   * `packets_received` - data packets received. This does not include connectivity checks.
   * `candidate_pairs` - list of current candidate pairs. Changes after doing an ICE restart.
+  * `selected_candidate_pair_id` - ID of the selected pair in `candidate_pairs`, or `nil` if no
+    pair is selected. Its `local_cand_id` and `remote_cand_id` identify the corresponding entries
+    in `local_candidates` and `remote_candidates`.
   """
   @spec get_stats(pid(), timeout()) :: %{
           bytes_sent: non_neg_integer(),
           bytes_received: non_neg_integer(),
           packets_sent: non_neg_integer(),
           packets_received: non_neg_integer(),
+          selected_candidate_pair_id: non_neg_integer() | nil,
+          selected_candidate_pair_changes: non_neg_integer(),
           state: atom(),
           role: atom(),
           local_ufrag: binary(),

@@ -40,6 +40,7 @@ defmodule ExICE.ICEAgentTest do
              bytes_received: 0,
              packets_sent: 0,
              packets_received: 0,
+             selected_candidate_pair_id: nil,
              state: :new,
              role: :controlling,
              local_ufrag: local_ufrag,
