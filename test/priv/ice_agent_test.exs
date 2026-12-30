@@ -362,6 +362,23 @@ defmodule ExICE.Priv.ICEAgentTest do
     assert new_ice_agent == ice_agent
   end
 
+  test "get_stats/1 links the selected pair to stable candidate IDs" do
+    %{ice_agent: agent} = controlling_agent_in_completed(aggressive_nomination: false)
+    selected = selected_pair(agent)
+
+    stats = ICEAgent.get_stats(agent)
+    assert [pair] = stats.candidate_pairs
+    assert [local] = stats.local_candidates
+    assert [remote] = stats.remote_candidates
+    assert local.id == pair.local_cand_id
+    assert remote.id == pair.remote_cand_id
+    assert stats.selected_candidate_pair_id == selected.id
+    assert pair.id == stats.selected_candidate_pair_id
+    assert ICEAgent.get_stats(agent).local_candidates == [local]
+
+    assert ICEAgent.get_stats(ICEAgent.restart(agent)).selected_candidate_pair_id == nil
+  end
+
   test "close/1" do
     ice_agent =
       ICEAgent.new(
@@ -1081,7 +1098,7 @@ defmodule ExICE.Priv.ICEAgentTest do
 
       raw_request = Message.encode(request)
 
-      _ice_agent =
+      ice_agent =
         ICEAgent.handle_udp(
           ice_agent,
           socket,
@@ -1091,6 +1108,7 @@ defmodule ExICE.Priv.ICEAgentTest do
         )
 
       assert_unauthenticated_error_response(socket, request)
+      assert ICEAgent.get_stats(ice_agent).unmatched_requests == 1
     end
 
     test "with non-matching fingerprint", %{ice_agent: ice_agent, remote_cand: remote_cand} do
@@ -1335,6 +1353,20 @@ defmodule ExICE.Priv.ICEAgentTest do
         |> ICEAgent.add_remote_candidate(@remote_cand)
 
       %{ice_agent: ice_agent, remote_cand: @remote_cand}
+    end
+
+    test "get_stats/1 links an in-progress pair to both candidates before nomination", %{
+      ice_agent: ice_agent
+    } do
+      ice_agent = ICEAgent.handle_ta_timeout(ice_agent)
+      stats = ICEAgent.get_stats(ice_agent)
+
+      assert stats.selected_candidate_pair_id == nil
+      assert [%{state: :in_progress, nominated?: false} = pair] = stats.candidate_pairs
+      assert [local] = stats.local_candidates
+      assert [remote] = stats.remote_candidates
+      assert pair.local_cand_id == local.id
+      assert pair.remote_cand_id == remote.id
     end
 
     test "request", %{ice_agent: ice_agent} do

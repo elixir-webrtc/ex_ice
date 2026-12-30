@@ -65,7 +65,9 @@ defmodule ExICE.Priv.CandidateBase do
 
   @spec to_candidate(t()) :: ExICE.Candidate.t()
   def to_candidate(cand) do
-    ExICE.Candidate.new(cand.type,
+    %ExICE.Candidate{
+      id: cand.id,
+      type: cand.type,
       address: cand.address,
       port: cand.port,
       base_address: cand.base_address,
@@ -74,6 +76,6 @@ defmodule ExICE.Priv.CandidateBase do
       transport: cand.transport,
       priority: cand.priority,
       tcp_type: cand.tcp_type
-    )
+    }
   end
 end
